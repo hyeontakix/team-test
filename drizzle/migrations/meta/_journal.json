@@ -1,0 +1,13 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1770385787182,
+      "tag": "0000_nifty_overlord",
+      "breakpoints": true
+    }
+  ]
+}
