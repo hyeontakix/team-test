@@ -4,136 +4,106 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Travel recommendation and itinerary generation web service using Next.js with local AI integration (Ollama). The app provides destination recommendations, detailed spot information, and AI-generated travel plans with fallback strategies.
+Travel recommendation and itinerary generation web service using Next.js with local AI integration (Ollama). The app provides destination recommendations, detailed spot information, and AI-generated travel plans with fallback strategies when Ollama is unavailable.
 
-## Quick Commands
+## Commands
 
 ```bash
+# Development
 npm run dev          # Start development server (http://localhost:3000)
 npm run build        # Build for production
-npm start            # Start production server
 npm run lint         # Run ESLint
+
+# Database
 npm run db:generate  # Generate Drizzle migrations from schema changes
 npm run db:migrate   # Run pending migrations
-npm run db:seed      # Seed database with initial destinations and spots
+npm run db:seed      # Seed database (10 destinations, ~48 spots)
+
+# Unit tests (Vitest)
+npm test             # Run all unit tests
+npm run test:watch   # Watch mode
+npx vitest run src/lib/ai/parser.test.ts  # Run a single test file
+
+# E2E tests (Playwright) — requires dev server or auto-starts one
+npm run test:e2e           # Run all E2E tests (41 tests, Chromium only)
+npm run test:e2e:headed    # Run with visible browser
+npm run test:e2e:ui        # Interactive UI mode
+npx playwright test e2e/home.spec.ts      # Run a single spec file
+npx playwright show-report                # View HTML report
 ```
 
 ## Architecture Overview
 
 ### Data Flow: DB-First Filtering → AI Generation
 
-1. **Destination/Spot Selection**: User picks destination, dates, budget
-2. **Database Filtering**: `src/lib/db/queries/` retrieves all matching spots from database
-3. **AI Prompt Building**: Filtered spots sent to AI (not all data), reducing token usage
-4. **AI Generation**: Ollama generates JSON-formatted itinerary via streaming
-5. **Cache & Storage**: Response cached in `aiCache` table, plan items stored in `planItems` table
+1. User picks destination, dates, budget → `src/app/plan/page.tsx`
+2. `src/lib/db/queries/` retrieves matching spots from SQLite
+3. Filtered spots sent to Ollama (reducing token usage) → `src/lib/ai/ollama-client.ts`
+4. AI generates JSON itinerary via SSE streaming → `src/app/api/ai/generate/route.ts`
+5. Response cached in `aiCache` table, plan items stored in `planItems` table
+6. If Ollama unavailable, `src/lib/ai/fallback.ts` generates deterministic plans from DB spots directly
 
 ### Key Directories
 
-- `src/app/` — Next.js App Router pages and API endpoints
+- `src/app/` — Next.js App Router pages and API routes
   - `api/ai/` — Ollama integration (generate, chat)
-  - `api/destinations/` — Destination API
+  - `api/plan/` — Plan CRUD (GET/POST/PATCH/DELETE)
   - `api/recommend/` — Recommendation engine
-  - `api/plan/` — Plan generation endpoint (main AI entry point)
-  - `destinations/`, `plan/`, `my/` — Page routes
+  - `api/destinations/` — Destination listing + detail
 - `src/lib/`
-  - `db/` — Database schema, queries, migrations
-  - `ai/` — Ollama client, prompts, parsing, caching, fallback generation
-  - `session.ts` — Cookie-based session management (no auth)
-- `src/components/` — Reusable UI components
-- `src/hooks/` — Custom hooks (e.g., `use-sse.ts` for streaming)
-- `scripts/seed.ts` — Database seeding script
+  - `db/schema.ts` — Drizzle ORM schema (SQLite at `data/travel.db`)
+  - `db/queries/` — Type-safe query functions
+  - `ai/` — Ollama client, prompts, response parsing, caching, fallback
+  - `session.ts` — Cookie-based session (`travel_session`, 30-day expiry, no auth)
+- `src/components/` — Reusable UI (nav, timeline, destination-card, loading-spinner)
+- `src/hooks/use-sse.ts` — SSE client hook (handles both streaming and JSON fallback)
+- `src/types/index.ts` — Shared Zod schemas and TypeScript types
+- `e2e/` — Playwright E2E tests
+- `scripts/seed.ts` — Database seeding
 
-### Database Schema
+### Database Schema (`src/lib/db/schema.ts`)
 
-Located in `src/lib/db/schema.ts`:
+Five tables: `destinations`, `spots`, `plans` (status: draft/generated/confirmed), `planItems` (cascade delete with plans), `aiCache` (TTL-based). Config: `drizzle.config.ts`.
 
-- **destinations** — Tourist destinations (name, region, budget, tags)
-- **spots** — Attractions/restaurants within destinations (type, price, duration)
-- **plans** — Travel itineraries (title, dates, budget, status: draft/generated)
-- **planItems** — Individual activities in a plan (day, time, cost, notes)
-- **aiCache** — Cached AI responses with request hash and TTL
+### Streaming Pattern
 
-Drizzle ORM config: `drizzle.config.ts` (SQLite at `data/travel.db`)
+API routes use SSE format (`data: {json}\n\n`). Final message includes `done: true`. Client-side `useSSE` hook in `src/hooks/use-sse.ts` manages subscription with `onChunk`, `onDone`, `onError` callbacks.
 
-## Important Implementation Details
+## Critical Conventions
 
-### AI Integration (Ollama)
+- **Zod v4 import**: `import { z } from "zod/v4"` (NOT `"zod"`)
+- **Client-side fetching**: Never call `fetch()` during render — use `useEffect` (causes Next.js build errors otherwise)
+- **Session**: `getSessionId()` is server-only (uses `cookies()` from `next/headers`)
+- **Path alias**: `@/*` maps to `./src/*`
 
-- **Model**: `llama3:8b` at `http://localhost:11434`
-- **Location**: `src/lib/ai/ollama-client.ts`
-- **Modes**:
-  - `generateJSON()` — Single request, JSON response
-  - `streamGenerate()` — Streaming responses for real-time UI updates
-  - `checkOllamaHealth()` — Validates Ollama availability
-- **Fallback**: If Ollama unavailable, `generateFallbackPlan()` from `src/lib/ai/fallback.ts` uses database spots directly
-- **Prompts**: System prompts in `src/lib/ai/prompts/`
-
-### Caching Strategy
-
-- Cache key: Hash of request parameters (destination, dates, budget, travelers, preferences)
-- TTL: 24 hours (configurable in `setAICache()`)
-- Queries: `src/lib/db/queries/cache.ts`
-- Avoids redundant AI calls for identical requests
-
-### Session Management
-
-- Cookie-based, no authentication
-- `getSessionId()` in `src/lib/session.ts` creates/retrieves session cookie
-- 30-day expiry; used to scope plans per user
-
-### Streaming API Responses
-
-- Plan generation endpoint uses Server-Sent Events (SSE) format
-- Chunks sent as `data: {json}\n\n`
-- Final message includes `done: true` and full plan object
-- Client-side: `src/hooks/use-sse.ts` handles streaming subscription
-
-### Zod Validation
-
-- **Import**: `import { z } from "zod/v4"` (NOT `"zod"` — version 4 specific)
-- Used for response parsing and type validation
-- Parser functions in `src/lib/ai/parser.ts`
-
-## Development Notes
-
-### Modifying Database Schema
+## Modifying Database Schema
 
 1. Edit `src/lib/db/schema.ts`
-2. Run `npm run db:generate` to create migration in `drizzle/migrations/`
-3. Run `npm run db:migrate` to apply changes
-4. Optionally run `npm run db:seed` to repopulate test data
+2. `npm run db:generate` → creates migration in `drizzle/migrations/`
+3. `npm run db:migrate` → applies changes
+4. `npm run db:seed` → repopulates test data
 
-### Adding New AI Endpoints
+## Testing
 
-- Follow pattern in `src/app/api/ai/generate/route.ts`
+### Unit Tests (Vitest)
+
+- Location: colocated as `*.test.ts` next to source files in `src/`
+- Setup file: `src/__tests__/setup.ts`
+- Config: `vitest.config.ts` (node environment, globals enabled)
+
+### E2E Tests (Playwright)
+
+- Location: `e2e/*.spec.ts` (8 spec files, 41 tests)
+- Config: `playwright.config.ts` — sequential execution (`workers: 1`) due to SQLite
+- Global setup (`e2e/global-setup.ts`) runs db:migrate + db:seed before tests
+- Helpers (`e2e/helpers.ts`): `createPlanViaAPI()`, `deletePlanViaAPI()`, `waitForLoaded()`
+- AI endpoints: `/api/ai/generate` uses fallback mode (no Ollama needed); `/api/ai/chat` requires `page.route()` SSE mocking
+- Auto-starts dev server if not running (`webServer` config)
+
+## Adding New AI Endpoints
+
+Follow the pattern in `src/app/api/ai/generate/route.ts`:
 - Use `streamGenerate()` for streaming, `generateJSON()` for single responses
-- Implement caching with `getAICache()` / `setAICache()`
-- Add fallback logic if Ollama unavailable
-- Return proper headers (`Content-Type`, `Cache-Control`)
-
-### Client-Side Data Fetching
-
-- Do NOT call `fetch()` during component render (causes build errors)
-- Use `useEffect` hook with proper cleanup
-- See `src/hooks/use-sse.ts` for streaming pattern
-- Session ID available via `getSessionId()` on server only
-
-### Linting
-
-- ESLint configured with Next.js rules
-- Run: `npm run lint`
-- Fix issues before committing
-
-## Building & Deployment
-
-- Production build: `npm run build` (creates `.next/`)
-- Start server: `npm start`
-- Environment: Requires Ollama running locally for full features (graceful fallback if unavailable)
-
-## Debugging Tips
-
-- Check Ollama health: `curl http://localhost:11434/api/tags` should return available models
-- Database queries use Drizzle ORM syntax (type-safe SQL builder)
-- SSE streams: Check browser DevTools Network tab for `event-stream` responses
-- Cache misses: Query `aiCache` table to verify cache keys match expected parameters
+- Implement caching with `getAICache()` / `setAICache()` from `src/lib/db/queries/cache.ts`
+- Add fallback logic when Ollama is unavailable
+- Return SSE format with proper headers (`Content-Type: text/event-stream`)
